@@ -6,10 +6,10 @@ import { useDebouncedValue } from "@mantine/hooks";
 import { useForm } from "@mantine/form";
 import { zod4Resolver } from "mantine-form-zod-resolver";
 import { z } from "zod";
-import { DataTable } from "mantine-datatable";
+import { DataTable, type DataTableColumn } from "mantine-datatable";
 import { useQuery } from "@tanstack/react-query";
 import { MagnifyingGlassIcon, PlusIcon } from "@phosphor-icons/react";
-import type { Gql } from "@mgpl-diagnostics/client";
+import { MgplGraphQLError, type Gql } from "@mgpl-diagnostics/client";
 import { Enter } from "@/components/Enter";
 import { Field } from "@/components/Field";
 import { Guard } from "@/components/Guard";
@@ -42,14 +42,36 @@ function Patients() {
   const registering = params.get("new") === "1";
   const setRegistering = (on: boolean) => router.replace(on ? "/patients?new=1" : "/patients");
 
-  const result = useQuery({ queryKey: ["mgpl", "patients", q], queryFn: () => mgpl.patients.search(q, 50), enabled: q.length >= 2 });
+  const searching = q.length >= 2;
+  const result = useQuery({ queryKey: ["mgpl", "patients", q], queryFn: () => mgpl.patients.search(q, 50), enabled: searching });
   const table = useTable(result.data, { sortBy: "createdAt" });
+  const [page, setPage] = useState(1);
+  const list = useQuery({
+    queryKey: ["mgpl", "patients", "list", page],
+    queryFn: () => listPatients(PAGE + 1, (page - 1) * PAGE),
+    enabled: !searching,
+    placeholderData: (prev) => prev,
+  });
+  const rows = (list.data ?? []).slice(0, PAGE);
+  const more = (list.data?.length ?? 0) > PAGE;
+  // An api older than 0.1.7 can only search: then the page asks for two letters, as before.
+  const listUnsupported = list.error instanceof MgplGraphQLError && list.error.code === "GRAPHQL_VALIDATION_FAILED";
+  const shown = searching ? result : list;
+  const columns: DataTableColumn<Gql.Patient>[] = [
+    { accessor: "name", title: "Name", sortable: searching, render: (p) => <Text size="sm" fw={500}>{[p.title, p.name].filter(Boolean).join(" ")}</Text> },
+    { accessor: "uhid", title: "UHID", sortable: searching, render: (p) => <Text size="sm" ff="monospace" style={{ whiteSpace: "nowrap" }}>{p.uhid}</Text> },
+    { accessor: "sex", title: "Sex", render: (p) => humanize(p.sex), visibleMediaQuery: (t) => `(min-width: ${t.breakpoints.sm})` },
+    { accessor: "ageYears", title: "Age", textAlign: "right", sortable: searching, render: (p) => (p.ageYears != null ? `${p.ageYears} y` : "–") },
+    { accessor: "phone", title: "Phone", render: (p) => <Text size="sm" ff="monospace" style={{ whiteSpace: "nowrap" }}>{p.phone ?? "–"}</Text>, visibleMediaQuery: (t) => `(min-width: ${t.breakpoints.md})` },
+    { accessor: "branch.name", title: "Branch", visibleMediaQuery: (t) => `(min-width: ${t.breakpoints.lg})` },
+    { accessor: "createdAt", title: "Registered", sortable: searching, render: (p) => date(p.createdAt), visibleMediaQuery: (t) => `(min-width: ${t.breakpoints.md})` },
+  ];
 
   return (
     <Enter>
       <PageHeader
         title="Patients"
-        description="Search by name, phone or UHID"
+        description="Newest first. Search by name, phone or UHID"
         actions={can("patient:create") && <Button leftSection={<PlusIcon size={16} />} onClick={() => setRegistering(true)}>Register patient</Button>}
       />
       <TextInput
@@ -63,24 +85,31 @@ function Patients() {
         autoFocus
       />
       <div data-enter>
-        {result.isError ? (
-          <QueryError error={result.error} retry={() => result.refetch()} />
-        ) : (
+        {shown.isError && !(!searching && listUnsupported) ? (
+          <QueryError error={shown.error} retry={() => shown.refetch()} />
+        ) : searching ? (
           <DataTable<Gql.Patient>
             {...tableLook}
             {...table}
             fetching={result.isFetching}
-            noRecordsText={q.length < 2 ? "Type at least two letters to search" : "No patient matches. Check the spelling or register them"}
+            noRecordsText="No patient matches. Check the spelling or register them"
             onRowClick={({ record }) => setOpenId(record.id)}
-            columns={[
-              { accessor: "name", title: "Name", sortable: true, render: (p) => <Text size="sm" fw={500}>{[p.title, p.name].filter(Boolean).join(" ")}</Text> },
-              { accessor: "uhid", title: "UHID", sortable: true, render: (p) => <Text size="sm" ff="monospace" style={{ whiteSpace: "nowrap" }}>{p.uhid}</Text> },
-              { accessor: "sex", title: "Sex", render: (p) => humanize(p.sex), visibleMediaQuery: (t) => `(min-width: ${t.breakpoints.sm})` },
-              { accessor: "ageYears", title: "Age", textAlign: "right", sortable: true, render: (p) => (p.ageYears != null ? `${p.ageYears} y` : "–") },
-              { accessor: "phone", title: "Phone", render: (p) => <Text size="sm" ff="monospace" style={{ whiteSpace: "nowrap" }}>{p.phone ?? "–"}</Text>, visibleMediaQuery: (t) => `(min-width: ${t.breakpoints.md})` },
-              { accessor: "branch.name", title: "Branch", visibleMediaQuery: (t) => `(min-width: ${t.breakpoints.lg})` },
-              { accessor: "createdAt", title: "Registered", sortable: true, render: (p) => date(p.createdAt), visibleMediaQuery: (t) => `(min-width: ${t.breakpoints.md})` },
-            ]}
+            columns={columns}
+          />
+        ) : (
+          <DataTable<Gql.Patient>
+            {...tableLook}
+            fetching={list.isFetching}
+            records={listUnsupported ? [] : rows}
+            // The api pages by offset and doesn't return a total, so the pager knows only "is there more".
+            totalRecords={listUnsupported ? 0 : (page - 1) * PAGE + rows.length + (more ? 1 : 0)}
+            recordsPerPage={PAGE}
+            page={page}
+            onPageChange={setPage}
+            paginationText={({ from, to }) => `${from} to ${to}${more ? ", more on the next page" : ""}`}
+            noRecordsText={listUnsupported ? "Type at least two letters to search" : "No patients yet. Register the first one"}
+            onRowClick={({ record }) => setOpenId(record.id)}
+            columns={columns}
           />
         )}
       </div>
@@ -88,6 +117,20 @@ function Patients() {
       <RegisterPatient opened={registering} onClose={() => setRegistering(false)} onDone={(p) => { setSearch(p.uhid); setOpenId(p.id); }} />
     </Enter>
   );
+}
+
+const PAGE = 25;
+
+/** Every patient, newest registration first (api 0.1.7: patients without a search, paged by offset). */
+function listPatients(limit: number, offset: number) {
+  return mgpl
+    .request<{ patients: Gql.Patient[] }>(
+      `query PatientList($limit: Int, $offset: Int) { patients(search: null, limit: $limit, offset: $offset) {
+        id uhid title name sex dob ageYears phone email createdAt branch { id code name }
+      } }`,
+      { limit, offset },
+    )
+    .then((d) => d.patients);
 }
 
 interface PatientHistory {
